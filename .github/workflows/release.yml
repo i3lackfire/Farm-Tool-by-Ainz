@@ -29,7 +29,6 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ github.token }}
       REQUESTED_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
@@ -42,6 +41,8 @@ jobs:
       - name: Quellcode und Version bestimmen
         id: source
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="$REQUESTED_TAG"
@@ -121,6 +122,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ steps.source.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
           DRAFT_ID: ${{ steps.source.outputs.draft_id }}
           SOURCE_ASSET_ID: ${{ steps.source.outputs.source_asset_id }}
         run: |
@@ -152,16 +154,18 @@ jobs:
             if [[ -n "$old" ]]; then
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
             fi
-            gh api --method POST -H 'Content-Type: application/octet-stream' "$upload_url?name=$asset" --input "$asset" --jq '.name'
+            curl --fail-with-body --silent --show-error --request POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$asset" "$upload_url?name=$asset" | jq -e --arg name "$asset" 'select(.name == $name) | .name'
           done
-          if [[ -n "$SOURCE_ASSET_ID" ]]; then
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$SOURCE_ASSET_ID"
-          fi
           # Publish only after both exact assets are present with expected sizes.
           assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets")"
           for asset in "$name" "$name.sha256"; do
             size="$(stat -c %s "$asset")"
             jq -e --arg name "$asset" --argjson size "$size" 'any(.[]; .name == $name and .size == $size and .state == "uploaded")' <<< "$assets" >/dev/null
           done
+          if [[ -n "$SOURCE_ASSET_ID" ]]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$SOURCE_ASSET_ID"
+          fi
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets")"
+          jq -e --arg name "$name" 'length == 2 and all(.[]; .name == $name or .name == ($name + ".sha256"))' <<< "$assets" >/dev/null
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false -F prerelease=false -f make_latest=true --jq '.html_url'
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' | grep -Fx "$TAG"
