@@ -1,0 +1,167 @@
+name: Farm-Tool Windows Release
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - 'Farm-Tool-by-Ainz-*-Quellcode.zip'
+      - '**.go'
+      - 'go.mod'
+      - 'assets/**'
+      - 'testdata/**'
+      - 'resources_windows_amd64.syso'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release-Tag, z. B. v0.6 (optional bei Quellcode im Repository)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: farm-tool-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUESTED_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.2'
+          cache: false
+      - name: Quellcode und Version bestimmen
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$REQUESTED_TAG"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ -z "$tag" || "$tag" == "$GITHUB_REF_NAME" ]]
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          fi
+          src="$GITHUB_WORKSPACE"
+          archive=""
+          if [[ -n "$tag" && -f "Farm-Tool-by-Ainz-${tag}-Quellcode.zip" ]]; then
+            archive="$GITHUB_WORKSPACE/Farm-Tool-by-Ainz-${tag}-Quellcode.zip"
+          elif [[ ! -f updater.go && -z "$tag" ]]; then
+            shopt -s nullglob
+            archives=(Farm-Tool-by-Ainz-v*-Quellcode.zip)
+            if (( ${#archives[@]} )); then
+              archive="$GITHUB_WORKSPACE/$(printf '%s\n' "${archives[@]}" | sort -V | tail -1)"
+            fi
+          fi
+          draft_id=""
+          source_asset_id=""
+          if [[ -z "$archive" && ! -f updater.go && -n "$tag" ]]; then
+            # Alternative: source archive attached to an unpublished release.
+            # It is deleted before publishing, so only the binaries become public.
+            draft_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -sr --arg tag "$tag" '[.[][] | select(.tag_name == $tag and .draft == true)] | if length == 1 then .[0].id else empty end')"
+            [[ -n "$draft_id" ]] || { echo "::error::Kein Quellcode und kein passender Release-Entwurf vorhanden."; exit 1; }
+            filename="Farm-Tool-by-Ainz-${tag}-Quellcode.zip"
+            source_asset_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/$draft_id/assets" | jq -r --arg name "$filename" '[.[] | select(.name == $name)] | if length == 1 then .[0].id else empty end')"
+            [[ -n "$source_asset_id" ]] || { echo "::error::Quellcode-ZIP fehlt im Entwurf."; exit 1; }
+            archive="$RUNNER_TEMP/$filename"
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$source_asset_id" > "$archive"
+          fi
+          if [[ -n "$archive" ]]; then
+            src="$RUNNER_TEMP/farm-source"
+            mkdir -p "$src"
+            python3 - "$archive" "$src" <<'PY'
+          import pathlib, stat, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              infos = z.infolist()
+              if sum(i.file_size for i in infos) > 100 * 1024 * 1024:
+                  raise SystemExit("Archive too large")
+              for i in infos:
+                  p = pathlib.PurePosixPath(i.filename)
+                  if p.is_absolute() or ".." in p.parts or "\\" in i.filename or stat.S_ISLNK(i.external_attr >> 16):
+                      raise SystemExit("Unsafe archive entry")
+              z.extractall(sys.argv[2])
+          PY
+          fi
+          [[ -f "$src/updater.go" && -f "$src/go.mod" && -f "$src/main_windows.go" && -f "$src/resources_windows_amd64.syso" && -f "$src/assets/logo.png" ]]
+          version="$(sed -nE 's/^const appVersion = "([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p' "$src/updater.go")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          [[ -z "$tag" || "$tag" == "v$version" ]]
+          tag="v$version"
+          grep -Fx 'const updateRepo = "i3lackfire/Farm-Tool-by-Ainz"' "$src/updater.go"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "dir=$src" >> "$GITHUB_OUTPUT"
+          echo "draft_id=$draft_id" >> "$GITHUB_OUTPUT"
+          echo "source_asset_id=$source_asset_id" >> "$GITHUB_OUTPUT"
+      - name: Tests und Windows-Build
+        shell: bash
+        env:
+          SRC: ${{ steps.source.outputs.dir }}
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          go test -race -v ./...
+          mkdir -p "$RUNNER_TEMP/dist"
+          name="Farm-Tool-by-Ainz-$TAG.exe"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-H=windowsgui -s -w' -o "$RUNNER_TEMP/dist/$name" .
+          cd "$RUNNER_TEMP/dist"
+          sha256sum "$name" > "$name.sha256"
+          sha256sum -c "$name.sha256"
+      - name: Release mit beiden Dateien veröffentlichen
+        shell: bash
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+          DRAFT_ID: ${{ steps.source.outputs.draft_id }}
+          SOURCE_ASSET_ID: ${{ steps.source.outputs.source_asset_id }}
+        run: |
+          set -euo pipefail
+          name="Farm-Tool-by-Ainz-$TAG.exe"
+          cd "$RUNNER_TEMP/dist"
+          # Never replace an already published version.
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -s 'add // []')"
+          existing="$(jq -r --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == false)] | length' <<< "$releases")"
+          if [[ "$existing" != 0 ]]; then
+            echo "Release $TAG ist bereits veröffentlicht; keine Änderung."
+            exit 0
+          fi
+          latest="$(jq -r '[.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+(\\.[0-9]+)?$"))] | .[]' <<< "$releases" | sort -V | tail -1)"
+          if [[ -n "$latest" && "$(printf '%s\n%s\n' "$latest" "$TAG" | sort -V | tail -1)" != "$TAG" ]]; then
+            echo "::error::Ältere Version wird nicht als neuestes Release veröffentlicht."
+            exit 1
+          fi
+          if [[ -z "$DRAFT_ID" ]]; then
+            DRAFT_ID="$(jq -r --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true)] | if length == 1 then .[0].id else empty end' <<< "$releases")"
+          fi
+          if [[ -z "$DRAFT_ID" ]]; then
+            DRAFT_ID="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" -f name="Farm-Tool by Ainz $TAG" -f body="Automatisch gebaut; Tests und SHA-256-Prüfung bestanden." -F draft=true -F prerelease=false --jq .id)"
+          fi
+          # Upload by release ID, including unpublished drafts.
+          upload_url="https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets"
+          for asset in "$name" "$name.sha256"; do
+            old="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets" --jq ".[] | select(.name == \"$asset\") | .id")"
+            if [[ -n "$old" ]]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
+            fi
+            gh api --method POST -H 'Content-Type: application/octet-stream' "$upload_url?name=$asset" --input "$asset" --jq '.name'
+          done
+          if [[ -n "$SOURCE_ASSET_ID" ]]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$SOURCE_ASSET_ID"
+          fi
+          # Publish only after both exact assets are present with expected sizes.
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets")"
+          for asset in "$name" "$name.sha256"; do
+            size="$(stat -c %s "$asset")"
+            jq -e --arg name "$asset" --argjson size "$size" 'any(.[]; .name == $name and .size == $size and .state == "uploaded")' <<< "$assets" >/dev/null
+          done
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" -F draft=false -F prerelease=false -f make_latest=true --jq '.html_url'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' | grep -Fx "$TAG"
